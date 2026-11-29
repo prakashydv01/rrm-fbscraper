@@ -1,0 +1,122 @@
+import "dotenv/config";
+import crypto from "crypto";
+import { chromium } from "playwright";
+import { fileURLToPath } from "url";
+import { getCol } from "./db.js";
+import { log } from "./log.js";
+import { cleanText, ageHours } from "./util.js";
+
+const cleanUrl = (u) => (u.includes("story_fbid") ? u : u.split("?")[0]);
+
+const makeKey = (text, image) => {
+  const base = text
+    ? text.toLowerCase().replace(/\s+/g, " ").slice(0, 200)
+    : (image || "").split("?")[0];
+  return crypto.createHash("sha1").update(base).digest("hex");
+};
+
+// baseline = true → save what is on the page now as "old" (never posted)
+export default async function scrape({ baseline = false } = {}) {
+  const url = process.env.SOURCE_PAGE_URL;
+  const maxAge = Number(process.env.MAX_POST_AGE_HOURS || 48);
+  log.step(`SCRAPE started${baseline ? " (BASELINE mode)" : ""}. Source:`, url);
+  if (!url) return log.err("SOURCE_PAGE_URL is missing in .env");
+
+  const browser = await chromium.launch({
+    headless: process.env.DEBUG_HEADFUL !== "true",
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+  });
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      locale: "en-US",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    });
+    const page = await context.newPage();
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+    await page.waitForTimeout(5000);
+    const pageName = (await page.title()).split("|")[0].trim();
+
+    for (const sel of ['div[aria-label="Close"]', "text=Not now"]) {
+      const el = page.locator(sel).first();
+      if (await el.isVisible().catch(() => false)) await el.click().catch(() => {});
+    }
+
+    for (let i = 0; i < 2; i++) {
+      await page.mouse.wheel(0, 2500);
+      await page.waitForTimeout(1500);
+    }
+
+    const raw = await page.$$eval('div[role="article"]', (els) =>
+      els
+        .filter((el) => !el.parentElement?.closest('div[role="article"]'))
+        .slice(0, 8)
+        .map((el) => {
+          const link = el.querySelector(
+            'a[href*="/posts/"], a[href*="/videos/"], a[href*="/photo"], a[href*="/permalink"], a[href*="story_fbid"], a[href*="/reel/"]'
+          );
+          const msg = el.querySelector(
+            'div[data-ad-preview="message"], div[data-ad-comet-preview="message"]'
+          );
+          const imgs = [...el.querySelectorAll("img")]
+            .filter((i) => i.src.includes("scontent") && i.naturalWidth >= 300)
+            .sort((a, b) => b.naturalWidth - a.naturalWidth);
+          const when = link ? (link.getAttribute("aria-label") || link.innerText || "").trim() : "";
+          return {
+            text: msg ? msg.innerText : el.innerText,
+            url: link ? link.href : null,
+            image: imgs[0]?.src || null,
+            when,
+            pinned: /pinned|featured/i.test(el.innerText.slice(0, 250)),
+          };
+        })
+    );
+    log.info(`Found ${raw.length} top-level posts`);
+
+    const posts = [];
+    raw.forEach((p, i) => {
+      const n = `#${i + 1}`;
+      if (!p.url) return log.warn(`${n} dropped: no post link`);
+      if (p.pinned) return log.warn(`${n} dropped: pinned/featured post`);
+      const age = ageHours(p.when);
+      if (age !== null && age > maxAge)
+        return log.warn(`${n} dropped: too old ("${p.when}" ≈ ${Math.round(age)}h)`);
+      const item = { url: cleanUrl(p.url), image: p.image, text: cleanText(p.text, pageName) };
+      if (!item.image && item.text.length < 15) return log.warn(`${n} dropped: too little content`);
+      log.info(`${n} ok | age=${p.when || "unknown"} | text=${item.text.length} chars | image=${item.image ? "yes" : "no"}`);
+      posts.push(item);
+    });
+
+    if (posts.length === 0) {
+      await page.screenshot({ path: "debug-scrape.png" });
+      log.warn("No usable posts. Screenshot saved: debug-scrape.png");
+    }
+
+    const col = await getCol();
+    let saved = 0, known = 0;
+    for (const p of posts.reverse()) {
+      const key = makeKey(p.text, p.image);
+      const exists = await col.findOne({ $or: [{ url: p.url }, { key }] }, { projection: { _id: 1 } });
+      if (exists) { known++; log.info("KNOWN, skipped:", p.url); continue; }
+      try {
+        await col.insertOne({ ...p, key, status: baseline ? "old" : "pending", scrapedAt: new Date() });
+        saved++;
+        log.ok(baseline ? "BASELINE saved (won't be posted):" : "NEW post queued:", p.url);
+      } catch (e) {
+        if (e.code === 11000) known++;
+        else log.err("DB error:", e.message);
+      }
+    }
+    log.ok(`SCRAPE done | new=${saved} known=${known}`);
+  } catch (e) {
+    log.err("SCRAPE failed:", e.message);
+  } finally {
+    await browser.close();
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  scrape({ baseline: process.argv.includes("--baseline") }).finally(() => process.exit());
+}
