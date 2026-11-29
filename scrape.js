@@ -19,15 +19,19 @@ const makeKey = (text, image) => {
 export default async function scrape({ baseline = false } = {}) {
   const url = process.env.SOURCE_PAGE_URL;
   const maxAge = Number(process.env.MAX_POST_AGE_HOURS || 48);
+  const headful = process.env.DEBUG_HEADFUL === "true";
+
   log.step(`SCRAPE started${baseline ? " (BASELINE mode)" : ""}. Source:`, url);
   if (!url) return log.err("SOURCE_PAGE_URL is missing in .env");
 
-  const browser = await chromium.launch({
-    headless: process.env.DEBUG_HEADFUL !== "true",
-    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-  });
-
+  let browser;
   try {
+    browser = await chromium.launch({
+      headless: !headful,
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+    });
+    log.info("Browser launched", headful ? "(visible window)" : "");
+
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
       locale: "en-US",
@@ -35,23 +39,45 @@ export default async function scrape({ baseline = false } = {}) {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     });
     const page = await context.newPage();
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
-    await page.waitForTimeout(5000);
-    const pageName = (await page.title()).split("|")[0].trim();
 
-    for (const sel of ['div[aria-label="Close"]', "text=Not now"]) {
+    log.step("Opening page...");
+    const resp = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+    log.info("Page loaded | HTTP", resp?.status(), "|", page.url());
+    await page.waitForTimeout(5000);
+
+    const title = await page.title();
+    const pageName = title.split("|")[0].trim();
+
+    // Close popups
+    for (const sel of ['div[aria-label="Close"]', "text=Not now", "text=Decline optional cookies"]) {
       const el = page.locator(sel).first();
-      if (await el.isVisible().catch(() => false)) await el.click().catch(() => {});
+      if (await el.isVisible().catch(() => false)) {
+        await el.click().catch(() => {});
+        log.info("Closed popup:", sel);
+      }
     }
 
+    // Diagnostics: what is this page really?
+    const loginWall =
+      page.url().includes("/login") ||
+      (await page.locator('input[name="email"], input[name="pass"]').count()) > 0;
+    const bodyText = (await page.evaluate(() => document.body.innerText))
+      .slice(0, 200)
+      .replace(/\n/g, " | ");
+    log.info("Title:", title);
+    log.info("Login wall:", loginWall ? "YES (Facebook may be limiting results)" : "no");
+    log.info("Page text starts with:", bodyText);
+
+    log.step("Scrolling...");
     for (let i = 0; i < 2; i++) {
       await page.mouse.wheel(0, 2500);
       await page.waitForTimeout(1500);
     }
+    log.info("Scrolled, reading posts...");
 
     const raw = await page.$$eval('div[role="article"]', (els) =>
       els
-        .filter((el) => !el.parentElement?.closest('div[role="article"]'))
+        .filter((el) => !el.parentElement?.closest('div[role="article"]')) // posts only, not comments
         .slice(0, 8)
         .map((el) => {
           const link = el.querySelector(
@@ -75,6 +101,7 @@ export default async function scrape({ baseline = false } = {}) {
     );
     log.info(`Found ${raw.length} top-level posts`);
 
+    // Filter
     const posts = [];
     raw.forEach((p, i) => {
       const n = `#${i + 1}`;
@@ -85,7 +112,9 @@ export default async function scrape({ baseline = false } = {}) {
         return log.warn(`${n} dropped: too old ("${p.when}" ≈ ${Math.round(age)}h)`);
       const item = { url: cleanUrl(p.url), image: p.image, text: cleanText(p.text, pageName) };
       if (!item.image && item.text.length < 15) return log.warn(`${n} dropped: too little content`);
-      log.info(`${n} ok | age=${p.when || "unknown"} | text=${item.text.length} chars | image=${item.image ? "yes" : "no"}`);
+      log.info(
+        `${n} ok | age=${p.when || "unknown"} | text=${item.text.length} chars | image=${item.image ? "yes" : "no"}`
+      );
       posts.push(item);
     });
 
@@ -94,12 +123,19 @@ export default async function scrape({ baseline = false } = {}) {
       log.warn("No usable posts. Screenshot saved: debug-scrape.png");
     }
 
+    // Save
+    log.step("Saving to Atlas...");
     const col = await getCol();
-    let saved = 0, known = 0;
+    let saved = 0,
+      known = 0;
     for (const p of posts.reverse()) {
       const key = makeKey(p.text, p.image);
       const exists = await col.findOne({ $or: [{ url: p.url }, { key }] }, { projection: { _id: 1 } });
-      if (exists) { known++; log.info("KNOWN, skipped:", p.url); continue; }
+      if (exists) {
+        known++;
+        log.info("KNOWN, skipped:", p.url);
+        continue;
+      }
       try {
         await col.insertOne({ ...p, key, status: baseline ? "old" : "pending", scrapedAt: new Date() });
         saved++;
@@ -111,12 +147,20 @@ export default async function scrape({ baseline = false } = {}) {
     }
     log.ok(`SCRAPE done | new=${saved} known=${known}`);
   } catch (e) {
-    log.err("SCRAPE failed:", e.message);
+    log.err("SCRAPE failed:", e.stack || e.message);
   } finally {
-    await browser.close();
+    if (browser) await browser.close().catch(() => {});
+    log.info("Browser closed");
   }
 }
 
+// Run directly: node scrape.js   or   node scrape.js --baseline
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  scrape({ baseline: process.argv.includes("--baseline") }).finally(() => process.exit());
+  try {
+    await scrape({ baseline: process.argv.includes("--baseline") });
+  } catch (e) {
+    log.err("Fatal:", e.stack || e.message);
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  process.exit(0);
 }
