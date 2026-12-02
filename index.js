@@ -35,7 +35,7 @@ const guard = (req, res, next) =>
   req.query.key === process.env.CRON_KEY ? next() : res.sendStatus(401);
 
 app.get("/", (req, res) => res.send("ok")); // keep-alive target (not logged, to avoid noise)
-
+app.get("/health", (req, res) => res.sendStatus(204)); // empty body
 app.use((req, res, next) => {
   log.info(`${req.method} ${req.path}`);
   next();
@@ -43,7 +43,7 @@ app.use((req, res, next) => {
 
 app.get("/scrape", guard, (req, res) => { res.send("started"); run("scrape", scrape); });
 app.get("/publish", guard, (req, res) => { res.send("started"); run("publish", publishOne); });
-app.get("/health", (req, res) => res.sendStatus(204)); // empty body
+
 // ---------- Start ----------
 app.listen(process.env.PORT || 3000, async () => {
   log.ok("Server running on port", process.env.PORT || 3000);
